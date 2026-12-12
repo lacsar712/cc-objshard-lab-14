@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from db import connect
+from services.formal_lock import annotate_snapshot_pages, reconcile
 from services.shard_core import probe_manifest, session_decision
 
 TABLES = [('buckets', 'bucket_book', '桶册登记'), ('sessions', 'shard_session', '分片会话'), ('parts', 'shard_part', '分片落盘'), ('etags', 'etag_chain', 'ETag链核验'), ('completes', 'merge_complete', '合并完成'), ('lifecycles', 'lifecycle_policy', '生命周期策略'), ('releases', 'outbound_sign', '出站签发')]
@@ -23,6 +24,7 @@ def snapshot(ref: str = "") -> dict[str, Any]:
             "releases": conn.execute("SELECT * FROM outbound_sign ORDER BY id DESC LIMIT 8").fetchall(),
         }
     out = {key: [dict(row) for row in rows] for key, rows in packs.items()}
+    out = annotate_snapshot_pages(out)
     checks = []
     for key, rows in out.items():
         ok = bool(rows)
@@ -32,10 +34,12 @@ def snapshot(ref: str = "") -> dict[str, Any]:
         checks.append({"title": key, "ok": ok, "detail": detail})
     from services.rules import rules_bundle
 
+    ledger = reconcile()
     return {
         "ref": ref,
         "pages": out,
         "rules": rules_bundle(),
+        "formal_report": ledger,
         "readiness": {"summary_zh": "分片完整性链齐套概览", "checks": checks},
     }
 
@@ -109,6 +113,17 @@ def triage() -> dict[str, Any]:
         if bad:
             items.append({"kind": "链上异常", "ref": title, "text": f"有{bad}条异常状态"})
     items.extend(_review_sessions())
+    ledger = reconcile()
+    for entry in ledger["conflicts"]:
+        items.append(
+            {
+                "kind": "账实冲突",
+                "ref": entry["ref"],
+                "text": entry["text"],
+                "lock_reason": entry["lock_reason"],
+                "blocked": True,
+            }
+        )
     from services.rules import all_rule_entries
 
     for entry in all_rule_entries():

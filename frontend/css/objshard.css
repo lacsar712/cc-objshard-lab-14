@@ -120,3 +120,14 @@ th, td { border-bottom: 1px solid var(--line); padding: 8px; text-align: left; f
   .os-top { justify-content: flex-start; }
   .os-top button { margin-left: 0; }
 }
+.lock-panel { display: flex; flex-direction: column; gap: 8px; }
+.lock-panel .lock-row {
+  border: 1px solid var(--line);
+  border-left: 4px solid #4f46e5;
+  border-radius: 10px;
+  padding: 8px 10px;
+  background: #f8fafc;
+  font-size: .88rem;
+}
+.lock-panel .lock-row.bad { border-left-color: var(--danger); background: #fff1f2; }
+.lock-cross { margin-top: 8px; font-size: .85rem; }

@@ -4,7 +4,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from db import audit, connect, now_iso
+from db import audit, connect, now_iso, write_transaction
+from services.formal_lock import (
+    annotate_merge,
+    chain_session_map,
+    ensure_no_trial_rollback,
+    formal_map,
+    reconcile,
+)
 from services.policy import validate_status
 
 _NUM = ('merged_bytes',)
@@ -16,13 +23,19 @@ def list_items(limit: int = 200) -> list[dict[str, Any]]:
             "SELECT * FROM merge_complete ORDER BY id DESC LIMIT ?",
             (limit,),
         ).fetchall()
-    return [dict(r) for r in rows]
+        chains = chain_session_map(conn)
+        reports = formal_map(conn)
+    return [annotate_merge(dict(r), chains, reports) for r in rows]
 
 
 def get_item(item_id: int) -> dict[str, Any] | None:
     with connect() as conn:
         row = conn.execute("SELECT * FROM merge_complete WHERE id=?", (item_id,)).fetchone()
-    return dict(row) if row else None
+        if not row:
+            return None
+        chains = chain_session_map(conn)
+        reports = formal_map(conn)
+    return annotate_merge(dict(row), chains, reports)
 
 
 def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
@@ -44,12 +57,14 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     cols = ['merge_no', 'chain_no', 'object_etag', 'merged_bytes', 'status', 'note', 'actor', 'created_at', 'updated_at']
     values = [data.get(col) for col in cols]
     placeholders = ", ".join("?" for _ in cols)
-    with connect() as conn:
+    with write_transaction() as conn:
+        # 合并进度新建同样不得为已有正式报告的链挂试写影子记录。
+        session_no = chain_session_map(conn).get(str(data.get("chain_no") or ""), "")
+        ensure_no_trial_rollback(session_no, data.get("status"), "合并完成记录", conn=conn)
         cur = conn.execute(
             "INSERT INTO merge_complete (" + ", ".join(cols) + ") VALUES (" + placeholders + ")",
             values,
         )
-        conn.commit()
         item_id = int(cur.lastrowid)
     audit("merge_complete", item_id, "create", "合并完成写入", actor)
     item = get_item(item_id)
@@ -62,15 +77,18 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     if not status:
         raise ValueError("状态不能为空")
     validate_status("merge_complete", status)
-    old = get_item(item_id)
-    if not old:
-        raise ValueError("记录不存在")
-    with connect() as conn:
+    with write_transaction() as conn:
+        row = conn.execute("SELECT * FROM merge_complete WHERE id=?", (item_id,)).fetchone()
+        if not row:
+            raise ValueError("记录不存在")
+        old = dict(row)
+        session_no = chain_session_map(conn).get(str(old.get("chain_no") or ""), "")
+        # 正式完整性报告在册未撤回：合并进度也不得退回试写态。
+        ensure_no_trial_rollback(session_no, status, "合并完成记录", conn=conn)
         conn.execute(
             "UPDATE merge_complete SET status=?, updated_at=? WHERE id=?",
             (status, now_iso(), item_id),
         )
-        conn.commit()
     audit("merge_complete", item_id, "status", str(old.get("status")) + " -> " + status, actor)
     item = get_item(item_id)
     if not item:
@@ -105,7 +123,8 @@ def page_bundle() -> dict[str, Any]:
         "summary": summarize(),
         "checks": len(rows),
         "sample": rows[:3],
-        "note": "合并完成承接对象分片主链，下游联读走完整性门闩。",
+        "note": "合并完成承接对象分片主链，下游联读走完整性门闩；正式完整性报告在册时锁定回退试态。",
+        "formal_report": reconcile(),
         "key_field": "merge_no",
     }
 

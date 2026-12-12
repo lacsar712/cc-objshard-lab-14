@@ -9,6 +9,9 @@
     document.getElementById("summary-box").textContent = JSON.stringify(sum, null, 2);
     const chk = await OS.get(api + "/checks");
     document.getElementById("checks-box").textContent = "已跑 " + chk.checks + " 项核对\n" + (chk.sample || []).join("\n");
+    const snap = await OS.get("/api/gate/snapshot");
+    OS.renderLockPanel(document.getElementById("lock-box"), snap.formal_report);
+    OS.renderCrossState(document.getElementById("cross-state-box"), (snap.pages && snap.pages.etags) || []);
   }
   function bind() {
     OS.wireChrome();
@@ -31,6 +34,7 @@
         const out = await OS.get("/api/gate/snapshot?ref=" + encodeURIComponent(ref));
         document.getElementById("cross-out").textContent = JSON.stringify(out, null, 2);
         OS.renderReadiness(document.getElementById("readiness-box"), out.readiness);
+        OS.renderLockPanel(document.getElementById("lock-box"), out.formal_report);
       } catch (ex) { OS.flash(ex, true); }
     };
 

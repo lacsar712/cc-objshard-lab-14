@@ -12,6 +12,7 @@ from db import ensure_db
 from seed import seed_data
 from session_util import COOKIE, current_user, require_login, require_write
 from services.policy import policy_bundle
+from services.formal_lock import LockedError
 
 FRONTEND = Path(os.environ.get("LAB_FRONTEND") or str(Path(__file__).resolve().parents[1] / "frontend"))
 
@@ -213,6 +214,18 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
             svc = import_module(f"services.{modname}")
             try:
                 item = svc.create_item(body or {}, user["username"])
+            except LockedError as exc:
+                return _finish(
+                    json_bytes(
+                        {
+                            "error": str(exc),
+                            "code": exc.code,
+                            "lock_reason": exc.lock_reason,
+                            "report_no": exc.report_no,
+                        },
+                        423,
+                    )
+                )
             except ValueError as exc:
                 return _finish(json_bytes({"error": str(exc)}, 400))
             return _finish(json_bytes({"item": item}))
@@ -229,6 +242,18 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
             svc = import_module(f"services.{modname}")
             try:
                 item = svc.update_status(item_id, str((body or {}).get("status") or ""), user["username"])
+            except LockedError as exc:
+                return _finish(
+                    json_bytes(
+                        {
+                            "error": str(exc),
+                            "code": exc.code,
+                            "lock_reason": exc.lock_reason,
+                            "report_no": exc.report_no,
+                        },
+                        423,
+                    )
+                )
             except ValueError as exc:
                 return _finish(json_bytes({"error": str(exc)}, 400))
             return _finish(json_bytes({"item": item}))

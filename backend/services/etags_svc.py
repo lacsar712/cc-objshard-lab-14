@@ -4,7 +4,16 @@ from __future__ import annotations
 
 from typing import Any
 
-from db import audit, connect, now_iso
+from db import audit, connect, now_iso, write_transaction
+from services.formal_lock import (
+    LockedError,
+    annotate_chain,
+    ensure_formal_report_allowed,
+    is_formal,
+    is_trial,
+    reconcile,
+    session_status_map,
+)
 from services.policy import validate_status
 
 _NUM = ('part_count',)
@@ -16,7 +25,8 @@ def list_items(limit: int = 200) -> list[dict[str, Any]]:
             "SELECT * FROM etag_chain ORDER BY id DESC LIMIT ?",
             (limit,),
         ).fetchall()
-    return [dict(r) for r in rows]
+        statuses = session_status_map(conn)
+    return [annotate_chain(dict(r), statuses) for r in rows]
 
 
 def get_item(item_id: int) -> dict[str, Any] | None:
@@ -44,12 +54,13 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     cols = ['chain_no', 'session_no', 'part_count', 'composite_etag', 'status', 'note', 'actor', 'created_at', 'updated_at']
     values = [data.get(col) for col in cols]
     placeholders = ", ".join("?" for _ in cols)
-    with connect() as conn:
+    with write_transaction() as conn:
+        if is_formal(data.get("status")):
+            ensure_formal_report_allowed(data.get("session_no"), data.get("chain_no"), conn=conn)
         cur = conn.execute(
             "INSERT INTO etag_chain (" + ", ".join(cols) + ") VALUES (" + placeholders + ")",
             values,
         )
-        conn.commit()
         item_id = int(cur.lastrowid)
     audit("etag_chain", item_id, "create", "ETag链核验写入", actor)
     item = get_item(item_id)
@@ -62,15 +73,24 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     if not status:
         raise ValueError("状态不能为空")
     validate_status("etag_chain", status)
-    old = get_item(item_id)
-    if not old:
-        raise ValueError("记录不存在")
-    with connect() as conn:
+    with write_transaction() as conn:
+        row = conn.execute("SELECT * FROM etag_chain WHERE id=?", (item_id,)).fetchone()
+        if not row:
+            raise ValueError("记录不存在")
+        old = dict(row)
+        if is_formal(status) and not is_formal(old.get("status")):
+            ensure_formal_report_allowed(old.get("session_no"), old.get("chain_no"), conn=conn)
+        if is_formal(old.get("status")) and is_trial(status):
+            reason = (
+                "正式完整性报告 "
+                + str(old.get("chain_no") or "-")
+                + " 须先依规撤回作废（已中止/已过期）方可降回试写态，禁止直接抹回「草稿」"
+            )
+            raise LockedError(reason, lock_reason=reason, code="WITHDRAWAL_REQUIRED")
         conn.execute(
             "UPDATE etag_chain SET status=?, updated_at=? WHERE id=?",
             (status, now_iso(), item_id),
         )
-        conn.commit()
     audit("etag_chain", item_id, "status", str(old.get("status")) + " -> " + status, actor)
     item = get_item(item_id)
     if not item:
@@ -105,7 +125,8 @@ def page_bundle() -> dict[str, Any]:
         "summary": summarize(),
         "checks": len(rows),
         "sample": rows[:3],
-        "note": "ETag链核验承接对象分片主链，下游联读走完整性门闩。",
+        "note": "ETag链核验承接对象分片主链，下游联读走完整性门闩；正式完整性报告在册时锁定回退试态。",
+        "formal_report": reconcile(),
         "key_field": "chain_no",
     }
 

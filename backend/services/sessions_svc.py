@@ -4,7 +4,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from db import audit, connect, now_iso
+from db import audit, connect, now_iso, write_transaction
+from services.formal_lock import (
+    annotate_session,
+    ensure_no_trial_rollback,
+    formal_map,
+    merge_map,
+    reconcile,
+)
 from services.policy import validate_status
 
 _NUM = ('part_size', 'declared_parts')
@@ -16,13 +23,19 @@ def list_items(limit: int = 200) -> list[dict[str, Any]]:
             "SELECT * FROM shard_session ORDER BY id DESC LIMIT ?",
             (limit,),
         ).fetchall()
-    return [dict(r) for r in rows]
+        reports = formal_map(conn)
+        merges = merge_map(conn)
+    return [annotate_session(dict(r), reports, merges) for r in rows]
 
 
 def get_item(item_id: int) -> dict[str, Any] | None:
     with connect() as conn:
         row = conn.execute("SELECT * FROM shard_session WHERE id=?", (item_id,)).fetchone()
-    return dict(row) if row else None
+        if not row:
+            return None
+        reports = formal_map(conn)
+        merges = merge_map(conn)
+    return annotate_session(dict(row), reports, merges)
 
 
 def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
@@ -44,12 +57,13 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     cols = ['session_no', 'bucket_code', 'object_key', 'part_size', 'declared_parts', 'status', 'note', 'actor', 'created_at', 'updated_at']
     values = [data.get(col) for col in cols]
     placeholders = ", ".join("?" for _ in cols)
-    with connect() as conn:
+    with write_transaction() as conn:
+        # 新建记录同样不得为已有正式报告的会话再挂一条试会话影子行。
+        ensure_no_trial_rollback(data.get("session_no"), data.get("status"), "分片会话主行", conn=conn)
         cur = conn.execute(
             "INSERT INTO shard_session (" + ", ".join(cols) + ") VALUES (" + placeholders + ")",
             values,
         )
-        conn.commit()
         item_id = int(cur.lastrowid)
     audit("shard_session", item_id, "create", "分片会话写入", actor)
     item = get_item(item_id)
@@ -62,15 +76,17 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     if not status:
         raise ValueError("状态不能为空")
     validate_status("shard_session", status)
-    old = get_item(item_id)
-    if not old:
-        raise ValueError("记录不存在")
-    with connect() as conn:
+    with write_transaction() as conn:
+        row = conn.execute("SELECT * FROM shard_session WHERE id=?", (item_id,)).fetchone()
+        if not row:
+            raise ValueError("记录不存在")
+        old = dict(row)
+        # 正式完整性报告在册未撤回：拒绝把会话主行改回试会话，判与写同锁串行。
+        ensure_no_trial_rollback(old.get("session_no"), status, "分片会话主行", conn=conn)
         conn.execute(
             "UPDATE shard_session SET status=?, updated_at=? WHERE id=?",
             (status, now_iso(), item_id),
         )
-        conn.commit()
     audit("shard_session", item_id, "status", str(old.get("status")) + " -> " + status, actor)
     item = get_item(item_id)
     if not item:
@@ -105,7 +121,8 @@ def page_bundle() -> dict[str, Any]:
         "summary": summarize(),
         "checks": len(rows),
         "sample": rows[:3],
-        "note": "分片会话承接对象分片主链，下游联读走完整性门闩。",
+        "note": "分片会话承接对象分片主链，下游联读走完整性门闩；正式完整性报告在册时锁定回退试态。",
+        "formal_report": reconcile(),
         "key_field": "session_no",
     }
 

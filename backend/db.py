@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -126,9 +128,34 @@ def now_iso() -> str:
 
 
 def connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path())
+    conn = sqlite3.connect(db_path(), timeout=30)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+# 单库串行锁：正式报告锁定判定与主行改写必须在同一把锁内完成，
+# 避免两路并发同时把已有正式报告的 SES-OK 改回试会话造成双写。
+WRITE_LOCK = threading.RLock()
+
+
+@contextmanager
+def write_transaction():
+    """串行化写口：进入即 BEGIN IMMEDIATE，读-判-写全程持锁。"""
+    with WRITE_LOCK:
+        conn = connect()
+        conn.isolation_level = None
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn
+            conn.execute("COMMIT")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
 
 
 def ensure_db() -> None:
